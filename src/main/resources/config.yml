@@ -1,0 +1,3 @@
+# MythicMobsExtra configuration
+# All custom mechanics use the `mme:` prefix in MythicMobs skill YAML files.
+debug: false

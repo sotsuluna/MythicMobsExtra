@@ -1,0 +1,19 @@
+name: MythicMobsExtra
+version: ${project.version}
+main: com.sotsuluna.mythicmobsextra.MythicMobsExtraPlugin
+api-version: '1.21'
+depend: [MythicMobs]
+softdepend: [PlaceholderAPI, MythicLib, MMOCore]
+authors: [sotsuluna]
+description: Practical RPG extension for MythicMobs Free (math formulas, 1.21.11-safe mechanics, boss telegraphs & scaling).
+
+commands:
+  mme:
+    description: MythicMobsExtra admin & debug command
+    usage: /mme <list|eval|reload>
+    permission: mythicmobsextra.admin
+
+permissions:
+  mythicmobsextra.admin:
+    description: Access to /mme admin commands
+    default: op
