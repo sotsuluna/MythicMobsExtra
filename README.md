@@ -108,7 +108,7 @@ src/main/java/com/sotsuluna/mythicmobsextra/
 | `mme:cure` | `type`（`NEGATIVE` / `POSITIVE` / `ALL` / カンマ区切り効果名 例:`POISON,WITHER`）, `max`（最大解除数、`0`で無制限） |
 | `mme:potion` | `type`（ポーション効果名）, `duration`（tick数式）, `amplifier`（数式、0始まり）, `ambient`, `particles`, `icon` |
 | `mme:velocity` | `relative`（`true`で発動者→ターゲット基準）, `forward`（数式）, `up`（数式）, `x`/`y`/`z`（数式）, `mode`（`ADD` / `SET`） |
-| `mme:warp` | `distance`（数式）, `mode`（`FORWARD` / `BACKWARD` / `TO_TARGET` / `BEHIND_TARGET`）, `safe`（壁貫通防止、既定`true`）, `particle`, `sound` |
+| `mme:warp` | `distance`（数式）, `mode`（`FORWARD`=視線方向ブリンク（壁手前の安全な足場へ着地）/ `BACKWARD` / `TO_TARGET` / `BEHIND_TARGET`）, `safe`（壁貫通防止、既定`true`）, `particle`, `sound` |
 | `mme:telegraph` | `shape`（`CIRCLE` / `RING` / `CONE` / `LINE`）, `radius`, `innerRadius`, `angle`, `length`, `width`, `delay`（発動までのtick）, `interval`, `color`（例:`#FF2222`）, `hitColor`, `damage`（数式）, `ignoreArmor`, `targetPlayersOnly`, `skill`（命中時に実行するMythicMobsスキル名） |
 | `mme:scale` | `radius`（既定`40`）, `multiplier`（`players`変数を含む数式 例:`1 + 0.5 * (players - 1)`）, `minPlayers`, `maxPlayers` |
 | `mme:phase` | `phase`（整数）, `once`（既定`true`、同フェーズ以上の再発動防止）, `radius`, `message`, `title`, `subtitle`, `sound` |

@@ -13,6 +13,9 @@ import org.bukkit.FluidCollisionMode;
 import org.bukkit.Location;
 import org.bukkit.Particle;
 import org.bukkit.Sound;
+import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Entity;
 import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
@@ -21,6 +24,7 @@ import java.util.Locale;
 
 /**
  * Purpur 1.21.11-safe warp/blink/step mechanic.
+ * FORWARD (default) = eye-direction blink: raycasts along the line of sight, stops at walls and lands on a safe standing spot.
  * mme:warp{distance=6;mode=FORWARD|BACKWARD|TO_TARGET|BEHIND_TARGET;safe=true;particle=PORTAL;sound=ENTITY_ENDERMAN_TELEPORT}
  */
 public class SafeWarpMechanic implements ITargetedEntitySkill, ITargetedLocationSkill {
@@ -59,7 +63,7 @@ public class SafeWarpMechanic implements ITargetedEntitySkill, ITargetedLocation
                 dest.setDirection(bukkitTarget.getLocation().toVector().subtract(dest.toVector()));
             }
             case "BACKWARD" -> dest = rayTraceDest(caster.getLocation(), caster.getLocation().getDirection().multiply(-1), dist);
-            default -> dest = rayTraceDest(caster.getLocation(), caster.getLocation().getDirection(), dist);
+            default -> dest = lookWarpDest(caster, dist);
         }
 
         return performTeleport(caster, dest);
@@ -76,6 +80,51 @@ public class SafeWarpMechanic implements ITargetedEntitySkill, ITargetedLocation
         dest.setYaw(caster.getLocation().getYaw());
         dest.setPitch(caster.getLocation().getPitch());
         return performTeleport(caster, dest);
+    }
+
+    private static boolean isSafeStanding(Block feet) {
+        return feet.isPassable() && feet.getRelative(BlockFace.UP).isPassable();
+    }
+
+    /** Line-of-sight blink (ported from MMOCoreTreeLines /safewarp). */
+    private Location lookWarpDest(Entity casterEntity, double range) {
+        Location base = casterEntity.getLocation();
+        Location eye = (casterEntity instanceof LivingEntity le) ? le.getEyeLocation() : base.clone().add(0, 1.62, 0);
+        Vector dir = eye.getDirection().normalize();
+        double maxRange = Math.max(1.0, Math.min(100.0, range));
+        if (!safe) {
+            Location d = eye.clone().add(dir.clone().multiply(maxRange)).subtract(0, 1.62, 0);
+            d.setYaw(eye.getYaw());
+            d.setPitch(eye.getPitch());
+            return d;
+        }
+        RayTraceResult hit = eye.getWorld().rayTraceBlocks(eye, dir, maxRange, FluidCollisionMode.NEVER, true);
+        Block target;
+        if (hit != null && hit.getHitBlock() != null) {
+            Block hitBlock = hit.getHitBlock();
+            org.bukkit.block.BlockFace face = hit.getHitBlockFace();
+            target = (face == BlockFace.UP) ? hitBlock.getRelative(BlockFace.UP)
+                    : (face != null ? hitBlock.getRelative(face) : hitBlock.getRelative(BlockFace.UP));
+            if (face != BlockFace.UP && !isSafeStanding(target) && isSafeStanding(hitBlock.getRelative(BlockFace.UP))) {
+                target = hitBlock.getRelative(BlockFace.UP);
+            }
+            if (!isSafeStanding(target)) {
+                if (isSafeStanding(target.getRelative(BlockFace.DOWN))) target = target.getRelative(BlockFace.DOWN);
+                else if (isSafeStanding(target.getRelative(BlockFace.UP))) target = target.getRelative(BlockFace.UP);
+            }
+        } else {
+            Block b = eye.clone().add(dir.clone().multiply(maxRange)).getBlock();
+            Block chosen = b;
+            for (int dy = 0; dy <= 5; dy++) {
+                Block c = b.getRelative(0, -dy, 0);
+                if (!c.getRelative(BlockFace.DOWN).isPassable() && isSafeStanding(c)) { chosen = c; break; }
+            }
+            target = chosen;
+        }
+        Location dest = target.getLocation().add(0.5, 0.0, 0.5);
+        dest.setYaw(eye.getYaw());
+        dest.setPitch(eye.getPitch());
+        return dest;
     }
 
     private Location rayTraceDest(Location origin, Vector direction, double distance) {
