@@ -6,7 +6,9 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 import org.bukkit.Bukkit;
 import org.bukkit.Color;
+import org.bukkit.Location;
 import org.bukkit.NamespacedKey;
+import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.attribute.AttributeInstance;
 import org.bukkit.entity.ArmorStand;
@@ -23,70 +25,122 @@ import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityDeathEvent;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
 import org.bukkit.event.entity.EntityRemoveEvent;
+import org.bukkit.event.entity.EntitySpawnEvent;
 import org.bukkit.event.server.PluginDisableEvent;
+import org.bukkit.event.world.EntitiesLoadEvent;
 import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scheduler.BukkitTask;
-import org.bukkit.util.Transformation;
-import org.joml.AxisAngle4f;
-import org.joml.Vector3f;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class MobNameplateListener implements Listener {
 
-    private static final long HIDE_DELAY_TICKS = 8L * 20L; // 8 seconds
-    private static final float PASSENGER_Y_OFFSET = 0.45f;
+    private static final double PROXIMITY_RADIUS = 20.0;
+    private static final double PROXIMITY_RADIUS_SQUARED = PROXIMITY_RADIUS * PROXIMITY_RADIUS;
+    private static final long HP_DISPLAY_DURATION_MS = 5000L;
+    private static final long UPDATE_PERIOD_TICKS = 2L;
+    private static final double HEAD_OFFSET_Y = 0.55;
 
     private final JavaPlugin plugin;
     private final NamespacedKey baseNameKey;
     private final Map<UUID, NameplateEntry> activeNameplates = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastDamagedAt = new ConcurrentHashMap<>();
+    private BukkitTask trackingTask;
 
     private static final class NameplateEntry {
         UUID displayUuid;
-        BukkitTask hideTask;
+        String lastFormatted;
     }
 
     public MobNameplateListener(JavaPlugin plugin) {
         this.plugin = plugin;
         this.baseNameKey = new NamespacedKey(plugin, "mme_base_name");
+        start();
+    }
+
+    public void start() {
+        if (trackingTask != null) {
+            trackingTask.cancel();
+        }
+        trackingTask = Bukkit.getScheduler().runTaskTimer(plugin, this::tickNameplates, UPDATE_PERIOD_TICKS, UPDATE_PERIOD_TICKS);
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof LivingEntity entity)) return;
-        if (!isEligibleType(entity)) return;
-        Bukkit.getScheduler().runTask(plugin, () -> updateNameplate(entity, true));
+        if (!isEligibleTarget(entity)) return;
+        suppressVanillaNameplate(entity);
+        lastDamagedAt.put(entity.getUniqueId(), System.currentTimeMillis());
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (entity.isValid() && !entity.isDead() && isNearAnyPlayer(entity)) {
+                updateOrCreateNameplate(entity, System.currentTimeMillis());
+            }
+        });
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onHeal(EntityRegainHealthEvent event) {
         if (!(event.getEntity() instanceof LivingEntity entity)) return;
-        if (!activeNameplates.containsKey(entity.getUniqueId())) return;
-        Bukkit.getScheduler().runTask(plugin, () -> updateNameplate(entity, false));
+        UUID uuid = entity.getUniqueId();
+        if (!activeNameplates.containsKey(uuid)) return;
+        Bukkit.getScheduler().runTask(plugin, () -> {
+            if (entity.isValid() && !entity.isDead() && isNearAnyPlayer(entity)) {
+                updateOrCreateNameplate(entity, System.currentTimeMillis());
+            }
+        });
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onEntitySpawn(EntitySpawnEvent event) {
+        if (!(event.getEntity() instanceof LivingEntity entity)) return;
+        if (!isEligibleType(entity)) return;
+        Bukkit.getScheduler().runTaskLater(plugin, () -> {
+            if (entity.isValid() && isEligibleTarget(entity)) {
+                suppressVanillaNameplate(entity);
+            }
+        }, 1L);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onEntitiesLoad(EntitiesLoadEvent event) {
+        for (Entity raw : event.getEntities()) {
+            if (raw instanceof LivingEntity entity && isEligibleTarget(entity)) {
+                suppressVanillaNameplate(entity);
+            }
+        }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onDeath(EntityDeathEvent event) {
-        removeNameplate(event.getEntity().getUniqueId());
+        UUID uuid = event.getEntity().getUniqueId();
+        lastDamagedAt.remove(uuid);
+        removeNameplate(uuid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onEntitiesUnload(EntitiesUnloadEvent event) {
         for (Entity entity : event.getEntities()) {
-            removeNameplate(entity.getUniqueId());
+            UUID uuid = entity.getUniqueId();
+            lastDamagedAt.remove(uuid);
+            removeNameplate(uuid);
         }
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void onEntityRemove(EntityRemoveEvent event) {
-        removeNameplate(event.getEntity().getUniqueId());
+        UUID uuid = event.getEntity().getUniqueId();
+        lastDamagedAt.remove(uuid);
+        removeNameplate(uuid);
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -96,25 +150,85 @@ public final class MobNameplateListener implements Listener {
         }
     }
 
+    private void tickNameplates() {
+        long now = System.currentTimeMillis();
+        Map<UUID, LivingEntity> nearbyTargets = new HashMap<>();
+
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            if (!player.isOnline()) continue;
+            Location playerLoc = player.getLocation();
+            World world = playerLoc.getWorld();
+            if (world == null) continue;
+
+            for (Entity nearby : player.getNearbyEntities(PROXIMITY_RADIUS, PROXIMITY_RADIUS, PROXIMITY_RADIUS)) {
+                if (!(nearby instanceof LivingEntity entity)) continue;
+                UUID uuid = entity.getUniqueId();
+                if (nearbyTargets.containsKey(uuid)) continue;
+                if (!entity.isValid() || entity.isDead()) continue;
+                if (!world.equals(entity.getWorld())) continue;
+                if (entity.getLocation().distanceSquared(playerLoc) > PROXIMITY_RADIUS_SQUARED) continue;
+                if (!isEligibleTarget(entity)) continue;
+                nearbyTargets.put(uuid, entity);
+            }
+        }
+
+        Set<UUID> seenInRange = new HashSet<>(nearbyTargets.keySet());
+        for (LivingEntity entity : nearbyTargets.values()) {
+            updateOrCreateNameplate(entity, now);
+        }
+
+        for (UUID existingUuid : new ArrayList<>(activeNameplates.keySet())) {
+            if (!seenInRange.contains(existingUuid)) {
+                removeNameplate(existingUuid);
+            }
+        }
+
+        lastDamagedAt.entrySet().removeIf(entry -> now - entry.getValue() > HP_DISPLAY_DURATION_MS);
+    }
+
+    private boolean isNearAnyPlayer(LivingEntity entity) {
+        World world = entity.getWorld();
+        if (world == null) return false;
+        Location entityLoc = entity.getLocation();
+        for (Player player : world.getPlayers()) {
+            if (player.getLocation().distanceSquared(entityLoc) <= PROXIMITY_RADIUS_SQUARED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean isEligibleType(LivingEntity entity) {
         if (entity instanceof Player || entity instanceof ArmorStand) return false;
         return !entity.hasMetadata("NPC");
     }
 
-    public void updateNameplate(LivingEntity entity, boolean refreshTimer) {
+    private boolean isEligibleTarget(LivingEntity entity) {
+        if (!isEligibleType(entity)) return false;
+        Optional<ActiveMob> optMob = MythicBukkit.inst().getMobManager().getActiveMob(entity.getUniqueId());
+        return optMob.isPresent() || entity instanceof Monster;
+    }
+
+    private void suppressVanillaNameplate(LivingEntity entity) {
+        if (entity.isCustomNameVisible()) {
+            entity.setCustomNameVisible(false);
+        }
+    }
+
+    private void updateOrCreateNameplate(LivingEntity entity, long now) {
         UUID entityUuid = entity.getUniqueId();
         if (!entity.isValid() || entity.isDead()) {
             removeNameplate(entityUuid);
             return;
         }
-        if (!isEligibleType(entity)) return;
 
         Optional<ActiveMob> optMob = MythicBukkit.inst().getMobManager().getActiveMob(entityUuid);
-        if (optMob.isEmpty() && !(entity instanceof Monster)) return;
-
-        if (!refreshTimer && !activeNameplates.containsKey(entityUuid)) {
+        if (optMob.isEmpty() && !(entity instanceof Monster)) {
+            removeNameplate(entityUuid);
             return;
         }
+
+        suppressVanillaNameplate(entity);
 
         String baseName = resolveBaseName(entity, optMob);
         int level = 1;
@@ -122,40 +236,52 @@ public final class MobNameplateListener implements Listener {
             level = Math.max(1, (int) Math.round(optMob.get().getLevel()));
         }
 
-        AttributeInstance maxAttr = entity.getAttribute(Attribute.MAX_HEALTH);
-        double maxHp = maxAttr != null ? maxAttr.getValue() : 20.0;
-        double hp = Math.max(0.0, Math.min(maxHp, entity.getHealth()));
-        double ratio = maxHp > 0 ? hp / maxHp : 0.0;
+        Long damagedAt = lastDamagedAt.get(entityUuid);
+        boolean showHp = damagedAt != null && (now - damagedAt) <= HP_DISPLAY_DURATION_MS;
+        if (damagedAt != null && !showHp) {
+            lastDamagedAt.remove(entityUuid);
+        }
 
-        int totalBars = 10;
-        int filled = (int) Math.round(ratio * totalBars);
-        if (hp > 0 && filled == 0) filled = 1;
-        String barColor = ratio > 0.5 ? "§a" : (ratio > 0.25 ? "§e" : "§c");
+        String formatted;
+        if (showHp) {
+            AttributeInstance maxAttr = entity.getAttribute(Attribute.MAX_HEALTH);
+            double maxHp = maxAttr != null ? maxAttr.getValue() : 20.0;
+            double hp = Math.max(0.0, Math.min(maxHp, entity.getHealth()));
+            double ratio = maxHp > 0 ? hp / maxHp : 0.0;
 
-        StringBuilder bar = new StringBuilder();
-        bar.append(barColor);
-        for (int i = 0; i < filled; i++) bar.append("█");
-        bar.append("§7");
-        for (int i = filled; i < totalBars; i++) bar.append("░");
+            int totalBars = 10;
+            int filled = (int) Math.round(ratio * totalBars);
+            if (hp > 0 && filled == 0) filled = 1;
+            String barColor = ratio > 0.5 ? "§a" : (ratio > 0.25 ? "§e" : "§c");
 
-        String formatted = String.format("§eLv.%d §f%s §8[%s§8] §f%d/%d",
-                level, baseName, bar, (int) Math.ceil(hp), (int) Math.ceil(maxHp));
-        Component textComponent = LegacyComponentSerializer.legacySection().deserialize(formatted);
+            StringBuilder bar = new StringBuilder();
+            bar.append(barColor);
+            for (int i = 0; i < filled; i++) bar.append("█");
+            bar.append("§7");
+            for (int i = filled; i < totalBars; i++) bar.append("░");
 
+            formatted = String.format("§eLv.%d §f%s §8[%s§8] §f%d/%d",
+                    level, baseName, bar, (int) Math.ceil(hp), (int) Math.ceil(maxHp));
+        } else {
+            formatted = String.format("§eLv.%d §f%s", level, baseName);
+        }
+
+        Location targetLoc = entity.getLocation().add(0.0, entity.getHeight() + HEAD_OFFSET_Y, 0.0);
         NameplateEntry entry = activeNameplates.computeIfAbsent(entityUuid, k -> new NameplateEntry());
-        TextDisplay display = resolveOrCreateDisplay(entity, entry, textComponent);
+        TextDisplay display = resolveOrCreateDisplay(targetLoc, entry, formatted);
         if (display == null) {
             removeNameplate(entityUuid);
             return;
         }
 
-        display.text(textComponent);
+        if (!formatted.equals(entry.lastFormatted)) {
+            display.text(LegacyComponentSerializer.legacySection().deserialize(formatted));
+            entry.lastFormatted = formatted;
+        }
 
-        if (refreshTimer) {
-            if (entry.hideTask != null) {
-                entry.hideTask.cancel();
-            }
-            entry.hideTask = Bukkit.getScheduler().runTaskLater(plugin, () -> removeNameplate(entityUuid), HIDE_DELAY_TICKS);
+        if (!display.getWorld().equals(targetLoc.getWorld())
+                || display.getLocation().distanceSquared(targetLoc) > 1.0e-5) {
+            display.teleport(targetLoc);
         }
     }
 
@@ -180,14 +306,11 @@ public final class MobNameplateListener implements Listener {
         return raw;
     }
 
-    private TextDisplay resolveOrCreateDisplay(LivingEntity entity, NameplateEntry entry, Component initialText) {
+    private TextDisplay resolveOrCreateDisplay(Location targetLoc, NameplateEntry entry, String initialFormatted) {
         if (entry.displayUuid != null) {
             Entity existing = Bukkit.getEntity(entry.displayUuid);
             if (existing instanceof TextDisplay td && td.isValid() && !td.isDead()
-                    && td.getWorld().equals(entity.getWorld())) {
-                if (!entity.getPassengers().contains(td) && !entity.addPassenger(td)) {
-                    td.teleport(entity.getLocation());
-                }
+                    && td.getWorld().equals(targetLoc.getWorld())) {
                 return td;
             }
             if (existing != null) {
@@ -195,9 +318,11 @@ public final class MobNameplateListener implements Listener {
             }
         }
 
-        if (entity.getWorld() == null) return null;
+        World world = targetLoc.getWorld();
+        if (world == null) return null;
 
-        TextDisplay display = entity.getWorld().spawn(entity.getLocation(), TextDisplay.class, td -> {
+        Component initialText = LegacyComponentSerializer.legacySection().deserialize(initialFormatted);
+        TextDisplay display = world.spawn(targetLoc, TextDisplay.class, td -> {
             td.setPersistent(false);
             td.setBillboard(Display.Billboard.CENTER);
             td.setAlignment(TextDisplay.TextAlignment.CENTER);
@@ -206,25 +331,12 @@ public final class MobNameplateListener implements Listener {
             td.setDefaultBackground(false);
             td.setBackgroundColor(Color.fromARGB(130, 0, 0, 0));
             td.setViewRange(0.5f);
-            td.setTransformation(new Transformation(
-                    new Vector3f(0f, PASSENGER_Y_OFFSET, 0f),
-                    new AxisAngle4f(),
-                    new Vector3f(1f, 1f, 1f),
-                    new AxisAngle4f()
-            ));
+            td.setTeleportDuration(2);
             td.text(initialText);
         });
 
-        if (!entity.addPassenger(display)) {
-            display.setTransformation(new Transformation(
-                    new Vector3f(0f, (float) (entity.getHeight() + 0.5), 0f),
-                    new AxisAngle4f(),
-                    new Vector3f(1f, 1f, 1f),
-                    new AxisAngle4f()
-            ));
-        }
-
         entry.displayUuid = display.getUniqueId();
+        entry.lastFormatted = initialFormatted;
         return display;
     }
 
@@ -232,10 +344,6 @@ public final class MobNameplateListener implements Listener {
         NameplateEntry entry = activeNameplates.remove(entityUuid);
         if (entry == null) return;
 
-        if (entry.hideTask != null) {
-            entry.hideTask.cancel();
-            entry.hideTask = null;
-        }
         if (entry.displayUuid != null) {
             Entity display = Bukkit.getEntity(entry.displayUuid);
             if (display != null) {
@@ -246,6 +354,11 @@ public final class MobNameplateListener implements Listener {
     }
 
     public void cleanupAll() {
+        if (trackingTask != null) {
+            trackingTask.cancel();
+            trackingTask = null;
+        }
+        lastDamagedAt.clear();
         for (UUID uuid : new ArrayList<>(activeNameplates.keySet())) {
             removeNameplate(uuid);
         }
