@@ -15,6 +15,7 @@ public class MythicMobsExtraPlugin extends JavaPlugin {
         saveDefaultConfig();
 
         Bukkit.getPluginManager().registerEvents(new MythicMobsListener(this), this);
+        Bukkit.getPluginManager().registerEvents(new MobNameplateListener(this), this);
 
         PluginCommand cmd = getCommand("mme");
         if (cmd != null) {
